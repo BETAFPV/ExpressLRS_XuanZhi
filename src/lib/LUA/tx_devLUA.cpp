@@ -23,6 +23,9 @@
     "K1000 Full Low Band;DK500 2.4G;200 Full Low Band;250 Low Band;X100 Full;X150;" \
     "50 2.4G;100 Full 2.4G;150 2.4G;250 2.4G;333 Full 2.4G;500 2.4G;" \
     "50 Low Band;100 Low Band;100 Full Low Band;200 Low Band"
+#elif defined(ELRS_OTA_V2)
+// 保留 3.x 的菜单索引，空字段对应 2.x 无法解码的空速。
+#define STR_LUA_PACKETRATES "50Hz(-117dBm);;150Hz(-112dBm);250Hz(-108dBm);;500Hz(-105dBm);;;;"
 #elif defined(RADIO_SX128X)
 #define STR_LUA_PACKETRATES \
     "50Hz(-115dBm);100Hz Full(-112dBm);150Hz(-112dBm);250Hz(-108dBm);333Hz Full(-105dBm);500Hz(-105dBm);" \
@@ -712,6 +715,7 @@ static void registerLuaParameters()
         config.SetAntennaMode(newAntennaMode);
       });
     }
+#if !defined(ELRS_OTA_V2)
     registerLUAParameter(&luaLinkMode, [](struct luaPropertiesCommon *item, uint8_t arg) {
       // Only allow changing when disconnected since we need to guarantee
       // the switch pack and unpack functions are matched on the tx and rx.
@@ -725,6 +729,7 @@ static void registerLuaParameters()
         setLuaWarningFlag(LUA_FLAG_ERROR_CONNECTED, true);
       }
     });
+#endif
     if (!firmwareOptions.is_airport)
     {
       registerLUAParameter(&luaModelMatch, [](struct luaPropertiesCommon *item, uint8_t arg) {
@@ -889,7 +894,12 @@ static int event()
 
   luaAntenna.options = get_elrs_airRateConfig(config.GetRate())->radio_type == RADIO_TYPE_LR1121_LORA_DUAL ? antennamodeOptsDualBand : antennamodeOpts;
 
+  // 已保存的 Full Res 开关配置迁入后，显示发射机实际采用的 Wide 或 Hybrid 模式。
+#if defined(ELRS_OTA_V2)
+  setLuaTextSelectionValue(&luaSwitch, adjustSwitchModeForAirRate((OtaSwitchMode_e)config.GetSwitchMode(), OTA4_PACKET_SIZE));
+#else
   setLuaTextSelectionValue(&luaSwitch, config.GetSwitchMode());
+#endif
   if (isMavlinkMode)
   {
     luaSwitch.options = OtaIsFullRes ? switchmodeOpts8chMav : switchmodeOpts4chMav;
@@ -903,7 +913,9 @@ static int event()
   {
     setLuaTextSelectionValue(&luaAntenna, config.GetAntennaMode());
   }
+#if !defined(ELRS_OTA_V2)
   setLuaTextSelectionValue(&luaLinkMode, config.GetLinkMode());
+#endif
   luadevUpdateModelID();
   setLuaTextSelectionValue(&luaModelMatch, (uint8_t)config.GetModelMatch());
   setLuaTextSelectionValue(&luaPower, config.GetPower() - MinPower);

@@ -92,6 +92,10 @@ static uint32_t lastPTRValidTimeMs;
 #endif
 
 static TxTlmRcvPhase_e TelemetryRcvPhase = ttrpTransmitting;
+#if defined(ELRS_OTA_V2)
+/** @brief  最近一次 SYNC 广播的遥测分母，供发包中断选择 2.x Wide 通道位宽。 */
+static uint8_t otaV2AdvertisedTlmDenom = 1;
+#endif
 StubbornReceiver TelemetryReceiver;
 StubbornSender MspSender;
 uint8_t CRSFinBuffer[CRSF_MAX_PACKET_LEN+1];
@@ -192,6 +196,12 @@ void ICACHE_RAM_ATTR LinkStatsFromOta(OTA_LinkStats_s * const ls)
   MspSender.ConfirmCurrentPayload(ls->mspConfirm);
 }
 
+/**
+ * @brief  校验并处理一次无线电下行遥测。
+ * @param  status  射频驱动报告的接收状态。
+ * @return  收到通过校验的遥测帧时返回 true。
+ * @note   由无线电接收中断调用。
+ */
 bool ICACHE_RAM_ATTR ProcessTLMpacket(SX12xxDriverCommon::rx_status const status)
 {
   if (status != SX12xxDriverCommon::SX12XX_RX_OK)
@@ -252,8 +262,24 @@ bool ICACHE_RAM_ATTR ProcessTLMpacket(SX12xxDriverCommon::rx_status const status
     switch (otaPktPtr->std.tlm_dl.type)
     {
       case ELRS_TELEMETRY_TYPE_LINK:
+#if defined(ELRS_OTA_V2)
+      {
+        // 2.x 的字节 4～6 分别是 SNR（整数 dB）、链路质量和 MSP 确认。
+        // 转为 3.x 的内部结构，供原有的功率控制和遥测上报使用。
+        const uint8_t *const bytes = otaPktPtr->std.tlm_dl.payload;
+        OTA_LinkStats_s stats = {
+          (uint8_t)(bytes[0] & 0x7f), (uint8_t)(bytes[0] >> 7),
+          (uint8_t)(bytes[1] & 0x7f), (uint8_t)(bytes[1] >> 7),
+          (uint8_t)(bytes[3] & 0x7f), (uint8_t)(bytes[4] == 1),
+          SNR_SCALE(constrain((int8_t)bytes[2], -32, 31))
+        };
+        LinkStatsFromOta(&stats);
+        break;
+      }
+#else
         LinkStatsFromOta(&otaPktPtr->std.tlm_dl.ul_link_stats.stats);
         break;
+#endif
 
       case ELRS_TELEMETRY_TYPE_DATA:
         if (firmwareOptions.is_airport)
@@ -328,6 +354,11 @@ expresslrs_tlm_ratio_e ICACHE_RAM_ATTR UpdateTlmRatioEffective()
   return retVal;
 }
 
+/**
+ * @brief  构造同步包，通知接收机跳频位置、空速、开关编码和遥测比例。
+ * @param  syncPtr  当前待发帧中的 SYNC 数据区。
+ * @note   由发包定时器中断调用。
+ */
 void ICACHE_RAM_ATTR GenerateSyncPacketData(OTA_Sync_s * const syncPtr)
 {
   const uint8_t SwitchEncMode = config.GetSwitchMode();
@@ -349,9 +380,22 @@ void ICACHE_RAM_ATTR GenerateSyncPacketData(OTA_Sync_s * const syncPtr)
 
   syncPtr->fhssIndex = FHSSgetCurrIndex();
   syncPtr->nonce = OtaNonce;
+#if defined(ELRS_OTA_V2)
+  // 2.x 按收到的比例切换 Wide 位宽。Disarmed 关闭遥测时，发射机可能暂时保留之前的接收时隙。
+  otaV2AdvertisedTlmDenom = TLMratioEnumToValue(newTlmRatio);
+  // 2.x 的 SYNC 字节 3 从高位到低位为 2 位空速、3 位遥测比例、2 位开关模式和 1 个保留位。
+  // 旧模型配置如果没有对应空速，继续广播实际发送的有效空速。
+  uint8_t wireRate = otaV2RateIndex(Index);
+  if (wireRate == UINT8_MAX)
+    wireRate = otaV2RateIndex(ExpressLRS_currAirRate_Modparams->index);
+  const uint8_t wireSwitchMode = SwitchEncMode == smHybridOr16ch ? 1 : 2;
+  reinterpret_cast<uint8_t *>(syncPtr)[2] = (wireRate << 6) |
+    ((newTlmRatio - TLM_RATIO_NO_TLM) << 3) | (wireSwitchMode << 1);
+#else
   syncPtr->rateIndex = Index;
   syncPtr->newTlmRatio = newTlmRatio - TLM_RATIO_NO_TLM;
   syncPtr->switchEncMode = SwitchEncMode;
+#endif
   syncPtr->UID3 = UID[3];
   syncPtr->UID4 = UID[4];
   syncPtr->UID5 = UID[5];
@@ -363,18 +407,44 @@ void ICACHE_RAM_ATTR GenerateSyncPacketData(OTA_Sync_s * const syncPtr)
   }
 }
 
+/**
+ * @brief  按遥控器串口时序和当前协议选出可用空速。
+ * @param  rateIndex  配置的 3.x 速率表索引。
+ * @return  实际可用的速率索引，2.x 模式最慢回退到 50 Hz。
+ */
 uint8_t adjustPacketRateForBaud(uint8_t rateIndex)
 {
-  return rateIndex = get_elrs_HandsetRate_max(rateIndex, handset->getMinPacketInterval());
+  // 遍历时跳过空中协议不支持的速率，避免将越界索引写入配置。
+  const uint8_t adjusted = get_elrs_HandsetRate_max(rateIndex, handset->getMinPacketInterval());
+#if defined(ELRS_OTA_V2)
+  return std::min(adjusted, (uint8_t)(RATE_MAX - 1));
+#else
+  return adjusted;
+#endif
 }
 
-void SetRFLinkRate(uint8_t index) // Set speed of RF link
+/**
+ * @brief  配置当前发射机的 ExpressLRS 空中速率和无线电参数。
+ * @param  index  3.x 速率表中的速率索引。
+ * @note   主循环在配置生效或绑定切换时调用。
+ */
+void SetRFLinkRate(uint8_t index)
 {
+#if defined(ELRS_OTA_V2)
+  // 绑定固定使用 50 Hz，普通链路还需兼顾串口速率和从 3.x 迁入的模型配置。
+  if (!InBindingMode)
+    index = adjustPacketRateForBaud(index);
+#endif
   expresslrs_mod_settings_s *const ModParams = get_elrs_airRateConfig(index);
   expresslrs_rf_pref_params_s *const RFperf = get_elrs_RFperfParams(index);
-  // Binding always uses invertIQ
+  // 绑定始终使用 InvertIQ，正常收发用 UID 的最低位选择 IQ 极性。
   bool invertIQ = InBindingMode || (UID[5] & 0x01);
   OtaSwitchMode_e newSwitchMode = (OtaSwitchMode_e)config.GetSwitchMode();
+#if defined(ELRS_OTA_V2)
+  // 3.x 的 12ch 模型迁入后，使用 2.x 能解码的 Wide 模式。
+  if (newSwitchMode > smHybridOr16ch)
+    newSwitchMode = smWideOr8ch;
+#endif
 
   bool subGHz = FHSSconfig->freq_center < 1000000000;
 #if defined(RADIO_LR1121)
@@ -578,7 +648,12 @@ void ICACHE_RAM_ATTR SendRCdataToRF()
       NextPacketIsMspData = true;
 
       injectBackpackPanTiltRollData(now);
+#if defined(ELRS_OTA_V2)
+      // 按接收机从同步包读到的比例编码，避免停用遥测期间 Wide 辅助通道位宽不一致。
+      OtaPackChannelData(&otaPkt, ChannelData, TelemetryReceiver.GetCurrentConfirm(), otaV2AdvertisedTlmDenom);
+#else
       OtaPackChannelData(&otaPkt, ChannelData, TelemetryReceiver.GetCurrentConfirm(), ExpressLRS_currTlmDenom);
+#endif
     }
   }
 
@@ -790,8 +865,14 @@ static void ConfigChangeCommit()
   devicesTriggerEvent();
 }
 
+/** @brief  等待同步包发完后应用和保存待生效的模型配置。 */
 static void CheckConfigChangePending()
 {
+#if defined(ELRS_OTA_V2)
+  // 绑定发包时固定为 50 Hz，推迟模型设置，直到离开绑定模式。
+  if (InBindingMode)
+    return;
+#endif
   if (config.IsModified() || ModelUpdatePending)
   {
     // Keep transmitting sync packets until the spam counter runs out
@@ -1006,6 +1087,10 @@ void SendUIDOverMSP()
   MspSender.SetDataToTransmit(MSPDataPackage, 5);
 }
 
+/**
+ * @brief  暂停正常链路，切到固定频率广播绑定 UID。
+ * @note   在主循环中调用，改射频参数前等待上一帧发送结束。
+ */
 static void EnterBindingMode()
 {
   if (InBindingMode)
@@ -1018,7 +1103,13 @@ static void EnterBindingMode()
   // Queue up sending the Master UID as MSP packets
   SendUIDOverMSP();
 
-  // Binding uses a CRCInit=0, 50Hz, and InvertIQ
+#if defined(ELRS_OTA_V2)
+  // 清除正常链路留下的遥测时隙，绑定期间只广播 UID。
+  TelemetryRcvPhase = ttrpTransmitting;
+  ExpressLRS_currTlmDenom = 1;
+  otaV2AdvertisedTlmDenom = 1;
+#endif
+  // 绑定使用 CRC 初值 0、50 Hz 和 InvertIQ。
   OtaCrcInitializer = 0;
   OtaNonce = 0; // Lock the OtaNonce to prevent syncspam packets
   InBindingMode = true; // Set binding mode before SetRFLinkRate() for correct IQ
@@ -1033,20 +1124,32 @@ static void EnterBindingMode()
   DBGLN("Entered binding mode at freq = %d", Radio.currFreq);
 }
 
+/** @brief  停止绑定广播并恢复正常空中链路。 */
 static void ExitBindingMode()
 {
   if (!InBindingMode)
     return;
 
+#if defined(ELRS_OTA_V2)
+  // 等待已发出的绑定帧结束，再改 CRC、收发时隙和射频参数。
+  hwTimer::stop();
+  while (busyTransmitting);
+  TelemetryRcvPhase = ttrpTransmitting;
+  ExpressLRS_currTlmDenom = 1;
+#endif
   MspSender.ResetState();
 
-  // Reset CRCInit to UID-defined value
+  // 恢复与接收端已保存 UID 对应的 CRC 初值，再退出绑定的固定频率模式。
   OtaUpdateCrcInitFromUid();
-  InBindingMode = false; // Clear binding mode before SetRFLinkRate() for correct IQ
-
+  InBindingMode = false;
+#if defined(ELRS_OTA_V2)
+  SetRFLinkRate(config.GetRate());
+  // 射频配置完成后，才恢复发包定时器。
   UARTconnected();
-
-  SetRFLinkRate(config.GetRate()); //return to original rate
+#else
+  UARTconnected();
+  SetRFLinkRate(config.GetRate());
+#endif
 
   DBGLN("Exiting binding mode");
 }
@@ -1163,8 +1266,8 @@ static void HandleUARTin()
         uartInputBuffer.pushBytes(buf, size);
         uartInputBuffer.unlock();
 
-        // Lets check if the data is Mav and auto change LinkMode
-        // Start the hwTimer since the user might be operating the module as a standalone unit without a handset.
+#if !defined(ELRS_OTA_V2)
+        // 检测到 MAVLink 后启用对应空中模式，独立使用时也启动定时器。
         if (connectionState == noCrossfire)
         {
           if (isThisAMavPacket(buf, size))
@@ -1173,6 +1276,7 @@ static void HandleUARTin()
             UARTconnected();
           }
         }
+#endif
       }
     }
   }
@@ -1339,6 +1443,10 @@ static void setupTarget()
   setupTargetCommon();
 }
 
+/**
+ * @brief  读取统一硬件配置及用户选项。
+ * @return  有可用硬件配置时返回 true，否则启动用于配置硬件的 Wi-Fi 页面。
+ */
 bool setupHardwareFromOptions()
 {
 #if defined(TARGET_UNIFIED_TX)
@@ -1358,6 +1466,10 @@ bool setupHardwareFromOptions()
   options_init();
 #endif
 
+#if defined(ELRS_OTA_V2)
+  // 2.x 接收机没有 Airport 空中帧解码，避免从已有配置启动透传模式。
+  firmwareOptions.is_airport = false;
+#endif
   return true;
 }
 

@@ -161,6 +161,10 @@ typedef struct {
 extern bool OtaIsFullRes;
 extern volatile uint8_t OtaNonce;
 extern uint16_t OtaCrcInitializer;
+/**
+ * @brief  根据当前 UID 恢复普通链路使用的 OTA CRC 初值。
+ * @note   切换绑定模式时，调用方仍需单独把 CRC 初值设为 0。
+ */
 void OtaUpdateCrcInitFromUid();
 
 enum OtaSwitchMode_e { smWideOr8ch = 0, smHybridOr16ch = 1, sm12ch = 2 };

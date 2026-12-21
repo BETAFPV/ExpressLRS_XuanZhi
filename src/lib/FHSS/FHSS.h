@@ -50,7 +50,11 @@ extern uint8_t FHSSsequence_DualBand[];
 extern uint_fast8_t sync_channel_DualBand;
 extern const fhss_config_t *FHSSconfigDualBand;
 
-// create and randomise an FHSS sequence
+/**
+ * @brief  按当前无线电区域和 UID 种子创建并打乱 FHSS 序列。
+ * @param  seed  收发双方一致的跳频随机种子。
+ * @note   同时设置同步频道并将跳频游标清零。
+ */
 void FHSSrandomiseFHSSsequence(uint32_t seed);
 void FHSSrandomiseFHSSsequenceBuild(uint32_t seed, uint32_t freqCount, uint_fast8_t sync_channel, uint8_t *sequence);
 

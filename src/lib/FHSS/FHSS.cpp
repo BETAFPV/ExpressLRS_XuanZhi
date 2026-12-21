@@ -78,10 +78,20 @@ bool FHSSuseDualBand = false;
 uint16_t primaryBandCount;
 uint16_t secondaryBandCount;
 
+/**
+ * @brief  按区域和 UID 种子初始化跳频序列及同步频道。
+ * @param  seed  当前空中协议从 UID 生成的种子。
+ * @note   在无线电开始收发前调用，函数会将跳频索引归零。
+ */
 void FHSSrandomiseFHSSsequence(const uint32_t seed)
 {
+    // 2.x 2.4GHz 在频道 40（2440.4 MHz）监听绑定和同步，3.x 使用频道 41。
     FHSSconfig = &domains[firmwareOptions.domain];
+#if defined(ELRS_OTA_V2)
+    sync_channel = FHSSconfig->freq_count / 2;
+#else
     sync_channel = (FHSSconfig->freq_count / 2) + 1;
+#endif
     freq_spread = (FHSSconfig->freq_stop - FHSSconfig->freq_start) * FREQ_SPREAD_SCALE / (FHSSconfig->freq_count - 1);
     primaryBandCount = (FHSS_SEQUENCE_LEN / FHSSconfig->freq_count) * FHSSconfig->freq_count;
 

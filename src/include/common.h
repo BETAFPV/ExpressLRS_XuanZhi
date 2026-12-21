@@ -310,11 +310,33 @@ extern expresslrs_mod_settings_s *ExpressLRS_currAirRate_Modparams;
 extern expresslrs_rf_pref_params_s *ExpressLRS_currAirRate_RFperfParams;
 extern uint32_t ChannelData[CRSF_NUM_CHANNELS]; // Current state of channels, CRSF format
 
+/**
+ * @brief  从 UID 的最后四个字节生成当前协议使用的跳频种子。
+ * @return  用于重建发射机与接收机相同 FHSS 序列的 32 位种子。
+ */
 uint32_t uidMacSeedGet();
 bool isDualRadio();
 void EnterBindingModeSafely(); // defined in rx_main/tx_main
 
-#if defined(RADIO_LR1121)
+#if defined(ELRS_OTA_V2)
+/**
+ * @brief  将 3.x 的 2.4GHz 空速索引转换为 2.x 的 SYNC 线码。
+ * @param  index  3.x 空速表索引。
+ * @return  0～3 对应 500、250、150、50 Hz。255 表示 2.x 无对应空速。
+ * @note   可在发包定时器中断中调用。
+ */
+uint8_t otaV2RateIndex(uint8_t index);
+
+/**
+ * @brief  检查空速是否能和 2.x 接收机通信。
+ * @param  index  3.x 空速表索引。
+ * @return  支持该空速时返回 true。
+ */
+inline bool isSupportedRFRate(uint8_t index)
+{
+    return otaV2RateIndex(index) != UINT8_MAX;
+}
+#elif defined(RADIO_LR1121)
 bool isSupportedRFRate(uint8_t index);
 #else
 inline bool isSupportedRFRate(uint8_t index) { return true; };

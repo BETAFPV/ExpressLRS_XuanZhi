@@ -24,10 +24,17 @@ static Crc2Byte ota_crc;
 ValidatePacketCrc_t OtaValidatePacketCrc;
 GeneratePacketCrc_t OtaGeneratePacketCrc;
 
+/**
+ * @brief  从当前 UID 恢复绑定结束后使用的空中 CRC 初值。
+ * @note   由主循环或初始化调用，绑定发送期间 CRC 初值由绑定流程单独设定。
+ */
 void OtaUpdateCrcInitFromUid()
 {
+    // 2.x 直接使用 UID 的末两字节，3.x 还会混入空中协议版本。
     OtaCrcInitializer = (UID[4] << 8) | UID[5];
+#if !defined(ELRS_OTA_V2)
     OtaCrcInitializer ^= OTA_VERSION_ID;
+#endif
 }
 
 static inline uint8_t ICACHE_RAM_ATTR HybridWideNonceToSwitchIndex(uint8_t const nonce)
@@ -53,11 +60,17 @@ static uint32_t packetCnt;
 /******** Decimate 11bit to 10bit functions ********/
 typedef uint32_t (*Decimate11to10_fn)(uint32_t ch11bit);
 
+#if !defined(ELRS_OTA_V2)
+/**
+ * @brief  将 3.x 普通遥控帧的 CRSF 有效范围缩放为 10 位。
+ * @param  ch11bit  输入的 11 位 CRSF 通道值。
+ * @return  限幅并缩放后的 0～1023。
+ */
 static uint32_t ICACHE_RAM_ATTR Decimate11to10_Limit(uint32_t ch11bit)
 {
-    // Limit 10-bit result to the range CRSF_CHANNEL_VALUE_MIN/MAX
     return CRSF_to_UINT10(constrain(ch11bit, CRSF_CHANNEL_VALUE_MIN, CRSF_CHANNEL_VALUE_MAX));
 }
+#endif
 
 static uint32_t ICACHE_RAM_ATTR Decimate11to10_Div2(uint32_t ch11bit)
 {
@@ -96,10 +109,24 @@ static void ICACHE_RAM_ATTR PackUInt11ToChannels4x10(uint32_t const * const src,
     }
 }
 
+/**
+ * @brief  打包 8 字节遥控帧中的四个主通道及 AUX1。
+ * @param  ota4  当前待发帧。
+ * @param  channelData  输入通道，使用 11 位 CRSF 数值。
+ */
 static void ICACHE_RAM_ATTR PackChannelDataHybridCommon(OTA_Packet4_s * const ota4, const uint32_t *channelData)
 {
     ota4->type = PACKET_TYPE_RCDATA;
-#if defined(DEBUG_RCVR_LINKSTATS)
+#if defined(ELRS_OTA_V2)
+    // 2.x 每路的高 8 位独占一个字节，低 2 位从 CH1 到 CH4 依次放入末字节的高位到低位。
+    for (uint8_t ch = 0; ch < 4; ++ch)
+    {
+        ota4->rc.ch.raw[ch] = channelData[ch] >> 3;
+    }
+    ota4->rc.ch.raw[4] = ((channelData[0] & 6) << 5) | ((channelData[1] & 6) << 3) |
+                        ((channelData[2] & 6) << 1) | ((channelData[3] & 6) >> 1);
+    ota4->rc.ch4 = CRSF_to_BIT(channelData[AUX1]);
+#elif defined(DEBUG_RCVR_LINKSTATS)
     // Incremental packet counter for verification on the RX side, 32 bits shoved into CH1-CH4
     ota4->dbg_linkstats.packetNum = packetCnt++;
 #else
@@ -110,22 +137,18 @@ static void ICACHE_RAM_ATTR PackChannelDataHybridCommon(OTA_Packet4_s * const ot
 #endif /* !DEBUG_RCVR_LINKSTATS */
 }
 
-/**
- * Hybrid switches packet encoding for sending over the air
- *
- * Analog channels are reduced to 10 bits to allow for switch encoding
- * Switch[0] is sent on every packet.
- * A 3 bit switch index and 3-4 bit value is used to send the remaining switches
- * in a round-robin fashion.
- *
- * Inputs: channelData, TelemetryStatus
- * Outputs: OTA_Packet4_s, side-effects the sentSwitch value
- */
-// The next switch index to send, where 0=AUX2 and 6=AUX8
+/** @brief  Hybrid 轮询索引，0 对应 AUX2，6 对应 AUX8。 */
 static uint8_t Hybrid8NextSwitchIndex;
 #if defined(UNIT_TEST)
 void OtaSetHybrid8NextSwitchIndex(uint8_t idx) { Hybrid8NextSwitchIndex = idx; }
 #endif
+/**
+ * @brief  在发包中断中编码 Hybrid 通道，并推进 AUX2～AUX8 轮询索引。
+ * @param  otaPktPtr  待发的 8 字节 OTA 帧。
+ * @param  channelData  11 位 CRSF 的通道数组。
+ * @param  TelemetryStatus  下行遥测确认位。
+ * @param  tlmDenom  遥测比例分母，Hybrid 模式无需使用。
+ */
 void ICACHE_RAM_ATTR GenerateChannelDataHybrid8(OTA_Packet_s * const otaPktPtr, const uint32_t *channelData,
                                                 bool const TelemetryStatus, uint8_t const tlmDenom)
 {
@@ -145,14 +168,15 @@ void ICACHE_RAM_ATTR GenerateChannelDataHybrid8(OTA_Packet_s * const otaPktPtr, 
     else
         value = CRSF_to_SWITCH3b(channelData[bitclearedSwitchIndex + 1 + 4]);
 
-    ota4->rc.switches =
-        TelemetryStatus << 6 |
-        // tell the receiver which switch index this is
-        bitclearedSwitchIndex << 3 |
-        // include the switch value
-        value;
+    // 2.x Hybrid 在字节 6 的 bit 6 放 AUX1、bit 7 放遥测确认。3.x 交换了这两个位置。
+#if defined(ELRS_OTA_V2)
+    ota4->rc.switches = (ota4->rc.ch4 << 6) | (bitclearedSwitchIndex << 3) | value;
+    ota4->rc.ch4 = TelemetryStatus;
+#else
+    ota4->rc.switches = (TelemetryStatus << 6) | (bitclearedSwitchIndex << 3) | value;
+#endif
 
-    // update the sent value
+    // 下个遥控帧发送下一个辅助通道。
     Hybrid8NextSwitchIndex = (bitclearedSwitchIndex + 1) % 7;
 }
 
@@ -172,16 +196,12 @@ static uint8_t ICACHE_RAM_ATTR HybridWideSwitchToOta(const uint32_t *channelData
 }
 
 /**
- * HybridWide switches packet encoding for sending over the air
- *
- * Analog channels are reduced to 10 bits to allow for switch encoding
- * Switch[0] is sent on every packet.
- * A 6 or 7 bit switch value is used to send the remaining switches
- * in a round-robin fashion.
- *
- * Inputs: cchannelData, TelemetryStatus
- * Outputs: OTA_Packet4_s
- **/
+ * @brief  在发包中断中编码 Wide 遥控帧，每帧发送主通道、AUX1 和一个轮询字段。
+ * @param  otaPktPtr  待发的 8 字节 OTA 帧。
+ * @param  channelData  11 位 CRSF 通道数组。
+ * @param  TelemetryStatus  下行遥测确认位。
+ * @param  tlmDenom  遥测比例分母，1 表示关闭遥测。
+ */
 void ICACHE_RAM_ATTR GenerateChannelDataHybridWide(OTA_Packet_s * const otaPktPtr, const uint32_t *channelData,
                                                    bool const TelemetryStatus, uint8_t const tlmDenom)
 {
@@ -191,18 +211,20 @@ void ICACHE_RAM_ATTR GenerateChannelDataHybridWide(OTA_Packet_s * const otaPktPt
     uint8_t telemBit = TelemetryStatus << 6;
     uint8_t nextSwitchIndex = HybridWideNonceToSwitchIndex(OtaNonce);
     uint8_t value;
-    // Using index 7 means the telemetry bit will always be sent in the packet
-    // preceding the RX's telemetry slot for all tlmDenom >= 8
-    // For more frequent telemetry rates, include the bit in every
-    // packet and degrade the value to 6-bit
-    // (technically we could squeeze 7-bits in for 2 channels with tlmDenom=4)
+    // 轮询索引 7 发送功率和遥测确认位。对分母大于等于 8 的比例，该帧总在遥测时隙之前。
+    // 更高的遥测频率需要在每帧携带确认位，辅助通道改用 6 位。
     if (nextSwitchIndex == 7)
     {
         value = telemBit | CRSF::LinkStatistics.uplink_TX_Power;
     }
     else
     {
+        // 2.x 在比例为 Off（分母 1）时也按 6 位解码，避免辅助通道数值翻倍。
+#if defined(ELRS_OTA_V2)
+        bool telemInEveryPacket = tlmDenom < 8;
+#else
         bool telemInEveryPacket = (tlmDenom > 1) && (tlmDenom < 8);
+#endif
         value = HybridWideSwitchToOta(channelData, nextSwitchIndex + 1, telemInEveryPacket);
         if (telemInEveryPacket)
             value |= telemBit;
@@ -506,15 +528,24 @@ void ICACHE_RAM_ATTR GeneratePacketCrcFull(OTA_Packet_s * const otaPktPtr)
     otaPktPtr->full.crc = ota_crc.calc((uint8_t*)otaPktPtr, OTA8_CRC_CALC_LEN, OtaCrcInitializer);
 }
 
+/**
+ * @brief  计算并写入 8 字节 OTA 帧的 CRC14。
+ * @param  otaPktPtr  待发帧，写入首字节的高六位和尾字节。
+ * @note   在发包定时器中断中运行。
+ */
 void ICACHE_RAM_ATTR GeneratePacketCrcStd(OTA_Packet_s * const otaPktPtr)
 {
 #if defined(TARGET_TX)
-    // artificially inject the low bits of the nonce on data packets, this will be overwritten with the CRC after it's calculated
+    // Wide 遥控帧把跳频时隙混入 CRC 输入。2.x 使用从 0 开始的时隙，3.x 使用从 1 开始的时隙。
     if (otaPktPtr->std.type == PACKET_TYPE_RCDATA && OtaSwitchModeCurrent == smWideOr8ch)
     {
-        otaPktPtr->std.crcHigh = (OtaNonce % ExpressLRS_currAirRate_Modparams->FHSShopInterval) + 1;
+        otaPktPtr->std.crcHigh = OtaNonce % ExpressLRS_currAirRate_Modparams->FHSShopInterval;
+#if !defined(ELRS_OTA_V2)
+        otaPktPtr->std.crcHigh++;
+#endif
     }
 #endif
+    // 用校验结果覆盖临时写入的时隙。
     uint16_t crc = ota_crc.calc((uint8_t*)otaPktPtr, OTA4_CRC_CALC_LEN, OtaCrcInitializer);
     otaPktPtr->std.crcHigh = (crc >> 8);
     otaPktPtr->std.crcLow  = crc;

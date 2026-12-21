@@ -77,10 +77,16 @@ expresslrs_mod_settings_s ExpressLRS_AirRateConfig[RATE_MAX] = {
     {3, RADIO_TYPE_SX128x_FLRC, RATE_DVDA_250HZ,     SX1280_FLRC_BR_0_650_BW_0_6, SX1280_FLRC_BT_1, SX1280_FLRC_CR_1_2,    32, TLM_RATIO_1_128, 2,  1000, OTA4_PACKET_SIZE, 4},
     {4, RADIO_TYPE_SX128x_LORA, RATE_LORA_500HZ,     SX1280_LORA_BW_0800,         SX1280_LORA_SF5,  SX1280_LORA_CR_LI_4_6, 12, TLM_RATIO_1_128, 4,  2000, OTA4_PACKET_SIZE, 1},
     {5, RADIO_TYPE_SX128x_LORA, RATE_LORA_333HZ_8CH, SX1280_LORA_BW_0800,         SX1280_LORA_SF5,  SX1280_LORA_CR_LI_4_8, 12, TLM_RATIO_1_128, 4,  3003, OTA8_PACKET_SIZE, 1},
+    // 250 和 150 Hz 的编码率寄存器值都是 0x07。2.x 将同一个值命名为 SX1280_LORA_CR_LI_4_7。
     {6, RADIO_TYPE_SX128x_LORA, RATE_LORA_250HZ,     SX1280_LORA_BW_0800,         SX1280_LORA_SF6,  SX1280_LORA_CR_LI_4_8, 14, TLM_RATIO_1_64,  4,  4000, OTA4_PACKET_SIZE, 1},
     {7, RADIO_TYPE_SX128x_LORA, RATE_LORA_150HZ,     SX1280_LORA_BW_0800,         SX1280_LORA_SF7,  SX1280_LORA_CR_LI_4_8, 12, TLM_RATIO_1_32,  4,  6666, OTA4_PACKET_SIZE, 1},
     {8, RADIO_TYPE_SX128x_LORA, RATE_LORA_100HZ_8CH, SX1280_LORA_BW_0800,         SX1280_LORA_SF7,  SX1280_LORA_CR_LI_4_8, 12, TLM_RATIO_1_32,  4, 10000, OTA8_PACKET_SIZE, 1},
+#if defined(ELRS_OTA_V2)
+    // 2.x 的 50 Hz 遥控及绑定都用 SF9 和编码率寄存器 0x06。
+    {9, RADIO_TYPE_SX128x_LORA, RATE_LORA_50HZ,      SX1280_LORA_BW_0800,         SX1280_LORA_SF9,  SX1280_LORA_CR_LI_4_6, 12, TLM_RATIO_1_16,  2, 20000, OTA4_PACKET_SIZE, 1}};
+#else
     {9, RADIO_TYPE_SX128x_LORA, RATE_LORA_50HZ,      SX1280_LORA_BW_0800,         SX1280_LORA_SF8,  SX1280_LORA_CR_LI_4_8, 12, TLM_RATIO_1_16,  2, 20000, OTA4_PACKET_SIZE, 1}};
+#endif
 
 expresslrs_rf_pref_params_s ExpressLRS_AirRateRFperf[RATE_MAX] = {
     {0, -104,   389, 2500, 2500,  3, 5000, DYNPOWER_SNR_THRESH_NONE, DYNPOWER_SNR_THRESH_NONE},
@@ -92,7 +98,12 @@ expresslrs_rf_pref_params_s ExpressLRS_AirRateRFperf[RATE_MAX] = {
     {6, -108,  3300, 3000, 2500,  6, 5000, SNR_SCALE( 3), SNR_SCALE(9.5)},
     {7, -112,  5871, 3500, 2500, 10, 5000, SNR_SCALE( 0), SNR_SCALE(8.5)},
     {8, -112,  7605, 3500, 2500, 11, 5000, SNR_SCALE( 0), SNR_SCALE(8.5)},
+#if defined(ELRS_OTA_V2)
+    // SF9 的灵敏度和空中耗时（µs）来自 2.x 的 50 Hz 速率表。
+    {9, -117, 18443, 4000, 2500,  0, 5000, SNR_SCALE(-1), SNR_SCALE(6.5)}};
+#else
     {9, -115, 10798, 4000, 2500,  0, 5000, SNR_SCALE(-1), SNR_SCALE(6.5)}};
+#endif
 #endif
 
 expresslrs_mod_settings_s *get_elrs_airRateConfig(uint8_t index)
@@ -196,11 +207,40 @@ uint8_t TLMBurstMaxForRateRatio(uint16_t const rateHz, uint8_t const ratioDiv)
     return retVal;
 }
 
+#if defined(ELRS_OTA_V2)
+/**
+ * @brief  将持久化配置中的 3.x 速率索引映射到 2.x 同步包的两位速率字段。
+ * @param  index  3.x 速率表索引。
+ * @return  对应的 2.x 线码，或 UINT8_MAX 表示不支持。
+ */
+uint8_t ICACHE_RAM_ATTR otaV2RateIndex(uint8_t index)
+{
+    // 3.x 的索引顺序包含额外的 FLRC、DVDA 和 Full Res 档位。
+    switch (index)
+    {
+    case 4: return 0; // 500 Hz
+    case 6: return 1; // 250 Hz
+    case 7: return 2; // 150 Hz
+    case 9: return 3; // 50 Hz
+    default: return UINT8_MAX;
+    }
+}
+#endif
+
+/**
+ * @brief  从 UID 的最后四个字节生成 FHSS 随机种子及 FLRC 同步字。
+ * @return  当前空中协议对应的 32 位种子。
+ */
 uint32_t uidMacSeedGet()
 {
-    const uint32_t macSeed = ((uint32_t)UID[2] << 24) + ((uint32_t)UID[3] << 16) +
-                             ((uint32_t)UID[4] << 8) + (UID[5]^OTA_VERSION_ID);
+    // 2.x 直接使用 UID，3.x 将协议版本混入种子。
+    const uint32_t macSeed = ((uint32_t)UID[2] << 24) | ((uint32_t)UID[3] << 16) |
+                             ((uint32_t)UID[4] << 8) | UID[5];
+#if defined(ELRS_OTA_V2)
     return macSeed;
+#else
+    return macSeed ^ OTA_VERSION_ID;
+#endif
 }
 
 bool ICACHE_RAM_ATTR isDualRadio()

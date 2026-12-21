@@ -115,7 +115,20 @@ public:
     uint8_t GetBoostChannel() const { return m_model->boostChannel; }
     uint8_t GetSwitchMode() const { return m_model->switchMode; }
     uint8_t GetAntennaMode() const { return m_model->txAntenna; }
-    uint8_t GetLinkMode() const { return m_model->linkMode; }
+    /**
+     * @brief  读取当前模型实际使用的无线链路模式。
+     * @return  2.x 空中协议固定使用普通模式，3.x 返回模型配置。
+     * @note   读取不会修改模型的持久化数据。
+     */
+    uint8_t GetLinkMode() const
+    {
+#if defined(ELRS_OTA_V2)
+        // 2.x 接收端无法解码 MAVLink 空中帧，旧模型也按普通遥控模式工作。
+        return TX_NORMAL_MODE;
+#else
+        return m_model->linkMode;
+#endif
+    }
     bool GetModelMatch() const { return m_model->modelMatch; }
     bool     IsModified() const { return m_modified; }
     uint8_t  GetVtxBand() const { return m_config.vtxBand; }

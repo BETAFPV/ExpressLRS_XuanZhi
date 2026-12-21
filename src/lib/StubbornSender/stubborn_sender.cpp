@@ -49,9 +49,11 @@ void StubbornSender::SetDataToTransmit(uint8_t* dataToTransmit, uint8_t lengthTo
 }
 
 /**
- * @brief: Copy up to maxLen bytes from the current package to outData
- * @returns: packageIndex
- ***/
+ * @brief  将当前分片复制到 OTA 发包缓冲区。
+ * @param  outData  目标缓冲区，由发包方提供。
+ * @param  maxLen  目标缓冲区的可写字节数。
+ * @return  携带数据的分片编号，或用于结束及重同步的编号。
+ */
 uint8_t StubbornSender::GetCurrentPayload(uint8_t *outData, uint8_t maxLen)
 {
     uint8_t packageIndex;
@@ -70,12 +72,16 @@ uint8_t StubbornSender::GetCurrentPayload(uint8_t *outData, uint8_t maxLen)
     case SENDING:
         {
             bytesLastPayload = std::min((uint8_t)(length - currentOffset), maxLen);
-            // If this is the last data chunk, and there has been at least one other packet
-            // skip the blank packet needed for WAIT_UNTIL_NEXT_CONFIRM
+            // 2.x 对编号 0 只确认结束，不复制数据，因此每个数据分片都必须有非零编号。
+#if defined(ELRS_OTA_V2)
+            packageIndex = currentPackage;
+#else
+            // 3.x 可以将最后一段数据放入编号 0 的结束帧。
             if (currentPackage > 1 && (currentOffset + bytesLastPayload) >= length)
                 packageIndex = 0;
             else
                 packageIndex = currentPackage;
+#endif
 
             memcpy(outData, &data[currentOffset], bytesLastPayload);
         }
@@ -87,6 +93,10 @@ uint8_t StubbornSender::GetCurrentPayload(uint8_t *outData, uint8_t maxLen)
     return packageIndex;
 }
 
+/**
+ * @brief  根据接收端确认位推进重发或分片状态。
+ * @param  telemetryConfirmValue  接收端在链路统计中回送的交替确认位。
+ */
 void StubbornSender::ConfirmCurrentPayload(bool telemetryConfirmValue)
 {
     stubborn_sender_state_e nextSenderState = senderState;
@@ -108,13 +118,15 @@ void StubbornSender::ConfirmCurrentPayload(bool telemetryConfirmValue)
         currentOffset += bytesLastPayload;
         if (currentOffset >= length)
         {
-            // A 0th packet is always requred so the reciver can
-            // differentiate a new send from a resend, if this is
-            // the first packet acked, send another, else IDLE
+            // 2.x 每条消息都需要独立的编号 0 结束帧，3.x 仅在最后一段未携带结束标记时补发。
+#if defined(ELRS_OTA_V2)
+            nextSenderState = WAIT_UNTIL_NEXT_CONFIRM;
+#else
             if (currentPackage == 1)
                 nextSenderState = WAIT_UNTIL_NEXT_CONFIRM;
             else
                 nextSenderState = SENDER_IDLE;
+#endif
         }
 
         currentPackage++;
