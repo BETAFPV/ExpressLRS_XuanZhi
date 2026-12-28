@@ -160,30 +160,31 @@ void CRSFHandset::makeLinkStatisticsPacket(uint8_t *buffer)
     buffer[payloadLen + 3] = crsf_crc.calc(&buffer[2], payloadLen + 1);
 }
 
-/**
- * Build a an extended type packet and queue it in the SerialOutFIFO
- * This is just a regular packet with 2 extra bytes with the sub src and target
- **/
-void CRSFHandset::packetQueueExtended(uint8_t type, void *data, uint8_t len)
+/** @brief 填充扩展 CRSF 帧头并将完整帧加入串口遥测队列。 */
+void CRSFHandset::packetQueueExtended(uint8_t type, const void *data, uint8_t len,
+                                      crsf_addr_e destination, uint8_t syncByte)
 {
+    // 队列首字节记录完整帧长度，扩展头另外记录目标和源地址。
     uint8_t buf[6] = {
         (uint8_t)(len + 6),
-        CRSF_ADDRESS_RADIO_TRANSMITTER,
+        syncByte,
         (uint8_t)(len + 4),
         type,
-        CRSF_ADDRESS_RADIO_TRANSMITTER,
+        destination,
         CRSF_ADDRESS_CRSF_TRANSMITTER
     };
 
-    // CRC - Starts at type, ends before CRC
+    // CRSF 外层 CRC 从帧类型开始，覆盖扩展地址和载荷。
+    const auto *payload = static_cast<const uint8_t *>(data);
     uint8_t crc = crsf_crc.calc(&buf[3], sizeof(buf)-3);
-    crc = crsf_crc.calc((byte *)data, len, crc);
+    crc = crsf_crc.calc(payload, len, crc);
 
+    // 在同一个队列锁内写完整帧，供 UART 输出逻辑提取。
     SerialOutFIFO.lock();
     if (SerialOutFIFO.ensure(buf[0] + 1))
     {
         SerialOutFIFO.pushBytes(buf, sizeof(buf));
-        SerialOutFIFO.pushBytes((byte *)data, len);
+        SerialOutFIFO.pushBytes(payload, len);
         SerialOutFIFO.push(crc);
     }
     SerialOutFIFO.unlock();
@@ -314,9 +315,76 @@ void CRSFHandset::RcPacketToChannelsData() // data is packed as 11 bits per chan
     }
 }
 
+#if defined(ELRS_TX_UART_UID)
+/**
+ * @brief 按 ExpressLRS 4.1.0 的 MSPv1 封装读取或保存本地 TX UID。
+ * @param header UART 收到且通过外层 CRC 校验的帧，调用期间由接收缓冲区持有。
+ * @return 已识别为本地 UID 子命令时返回 true，包含长度或校验错误的命令。
+ * @note 设备轮询只读当前生效的 UID 或提交待写值。Flash 写入和重启由 TX 主循环负责。
+ */
+bool CRSFHandset::processUidCommand(crsf_ext_header_t &header)
+{
+    // 4.1.0 将原 MSP_SET_RX_CONFIG (0x2D) 扩展为 MSP_ELRS_RXTX_CONFIG，UID 子命令为 0x00。
+    constexpr uint8_t uidSubcommand = 0x00;
+    constexpr uint8_t mspV1Start = 0x30;
+    constexpr uint8_t mspHeaderSize = ENCAPSULATED_MSP_HEADER_CRC_LEN - 1;
+    constexpr uint8_t uidPayloadSize = 1 + UID_LEN;
+    const bool read = header.type == CRSF_FRAMETYPE_MSP_REQ;
+    auto *msp = header.payload;
+
+    // 先确认帧内包含完整子命令，并且明确寻址本地 TX。
+    if ((!read && header.type != CRSF_FRAMETYPE_MSP_WRITE) ||
+        header.frame_size < CRSF_FRAME_LENGTH_EXT_TYPE_CRC + mspHeaderSize + 1 ||
+        header.dest_addr != CRSF_ADDRESS_CRSF_TRANSMITTER ||
+        msp[2] != MSP_SET_RX_CONFIG || msp[3] != uidSubcommand)
+    {
+        return false;
+    }
+
+    // 读帧载荷为 1 字节子命令，写帧再跟 6 字节 UID。兼容 CRSF MSP 带或省略内层校验的封装。
+    const uint8_t expectedPayloadSize = read ? 1 : uidPayloadSize;
+    const uint8_t mspSize = mspHeaderSize + expectedPayloadSize;
+    const uint8_t receivedSize = header.frame_size - CRSF_FRAME_LENGTH_EXT_TYPE_CRC;
+    if ((msp[0] & 0xf0) != mspV1Start || msp[1] != expectedPayloadSize ||
+        (receivedSize != mspSize && receivedSize != mspSize + 1) ||
+        (receivedSize == mspSize + 1 && msp[mspSize] != CalcCRCMsp(&msp[1], mspSize - 1)))
+    {
+        return true;
+    }
+
+    if (read)
+    {
+        // 应答包含子命令和当前空中链路使用的 6 字节 UID，目的地址取自请求源地址。
+        uint8_t reply[ENCAPSULATED_MSP_HEADER_CRC_LEN + uidPayloadSize] = {
+            mspV1Start, uidPayloadSize, MSP_SET_RX_CONFIG, uidSubcommand
+        };
+        memcpy(&reply[mspHeaderSize + 1], UID, UID_LEN);
+        reply[sizeof(reply) - 1] = CalcCRCMsp(&reply[1], sizeof(reply) - 2);
+        packetQueueExtended(CRSF_FRAMETYPE_MSP_RESP, reply, sizeof(reply), header.orig_addr, CRSF_SYNC_BYTE);
+    }
+    else
+    {
+        // 接收缓冲区即将处理下一帧，将这次写入复制给主循环统一停发和保存。
+        queueUartTxUid(&msp[mspHeaderSize + 1]);
+    }
+
+    return true;
+}
+#endif
+
+/**
+ * @brief 将收到的本地 CRSF 扩展帧分派到 UID、绑定、模型或参数处理路径。
+ * @param package 已通过外层 CRC 校验的 CRSF 帧。
+ * @return 已识别的本地命令返回 true。
+ */
 bool CRSFHandset::processInternalCrsfPackage(uint8_t *package)
 {
-    const crsf_ext_header_t *header = (crsf_ext_header_t *)package;
+    auto *header = reinterpret_cast<crsf_ext_header_t *>(package);
+#if defined(ELRS_TX_UART_UID)
+    // 本地 UID 命令在通用 Lua 参数回调之前完成处理。
+    if (processUidCommand(*header))
+        return true;
+#endif
     const crsf_frame_type_e packetType = (crsf_frame_type_e)header->type;
 
     // Enter Binding Mode

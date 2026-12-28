@@ -12,6 +12,15 @@
 #include "driver/uart.h"
 #endif
 
+#if defined(ELRS_TX_UART_UID)
+/**
+ * @brief 将 UART 收到的 UID 请求交给 TX 主循环保存。
+ * @param uid 指向 6 字节 UID，返回后调用者可复用缓冲区。
+ * @note ESP8285 的串口设备轮询与 TX 主循环在同一线程执行。
+ */
+void queueUartTxUid(const uint8_t *uid);
+#endif
+
 class CRSFHandset final : public Handset
 {
 
@@ -37,7 +46,18 @@ public:
 
     static void makeLinkStatisticsPacket(uint8_t *buffer);
 
-    static void packetQueueExtended(uint8_t type, void *data, uint8_t len);
+    /**
+     * @brief 将扩展 CRSF 帧复制到遥控器 UART 的发送队列。
+     * @param type CRSF 帧类型，须为扩展帧。
+     * @param data 有效载荷，调用结束后可复用。
+     * @param len 有效载荷字节数，最多为 CRSF_MAX_PACKET_LEN 减去 6 字节帧开销。
+     * @param destination 扩展头中的目标设备地址。
+     * @param syncByte 串口帧首字节，默认使用 3.x 的遥控器地址。
+     * @note 复用遥测队列的锁和容量处理，待下一个 UART 发送窗口发送。
+     */
+    static void packetQueueExtended(uint8_t type, const void *data, uint8_t len,
+                                    crsf_addr_e destination = CRSF_ADDRESS_RADIO_TRANSMITTER,
+                                    uint8_t syncByte = CRSF_ADDRESS_RADIO_TRANSMITTER);
 
     void setPacketInterval(int32_t PacketInterval) override;
     void JustSentRFpacket() override;
@@ -82,6 +102,14 @@ private:
     void duplex_set_RX() const;
     void duplex_set_TX() const;
     void RcPacketToChannelsData();
+#if defined(ELRS_TX_UART_UID)
+    /**
+     * @brief 处理遥控器 UART 发给本地 TX 的 UID 读写帧。
+     * @param header 已通过 UART 外层 CRC 校验的扩展帧。
+     * @return UID 子命令返回 true，其他帧返回 false。
+     */
+    bool processUidCommand(crsf_ext_header_t &header);
+#endif
     bool processInternalCrsfPackage(uint8_t *package);
     void alignBufferToSync(uint8_t startIdx);
     bool ProcessPacket();

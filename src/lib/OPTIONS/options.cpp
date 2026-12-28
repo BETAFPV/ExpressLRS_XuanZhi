@@ -249,6 +249,88 @@ void saveOptions()
     options.close();
 }
 
+#if defined(ELRS_TX_UART_UID)
+/** @brief 保存完整配置副本，直到 SPIFFS 可以用它替换 options.json。 */
+static constexpr char txUidOptionsTempPath[] = "/options-uid.tmp";
+
+/**
+ * @brief 打开已保存的配置，恢复上一次 UID 写入期间中断的文件替换。
+ * @return 配置文件句柄，无可读文件时返回空句柄。
+ */
+static File openSavedOptions()
+{
+    // SPIFFS 无法用 rename 覆盖现有文件。原文件已移除时，完整副本用于继续完成替换。
+    if (SPIFFS.exists(txUidOptionsTempPath))
+    {
+        if (SPIFFS.exists("/options.json"))
+        {
+            SPIFFS.remove(txUidOptionsTempPath);
+        }
+        else if (!SPIFFS.rename(txUidOptionsTempPath, "/options.json"))
+        {
+            return SPIFFS.open(txUidOptionsTempPath, "r");
+        }
+    }
+    return SPIFFS.open("/options.json", "r");
+}
+
+/** @brief 在现有固件选项中只更新绑定身份，并检查配置副本已完整写入。 */
+bool options_SetTxUID(const uint8_t uid[6])
+{
+    // 优先保留本固件版本的已存选项，否则从启动时的选项生成配置。
+    JsonDocument doc;
+    File current = openSavedOptions();
+    const bool currentMatches = current && !deserializeJson(doc, current) && doc.is<JsonObject>() &&
+        doc["flash-discriminator"] == firmwareOptions.flash_discriminator;
+    current.close();
+    if (SPIFFS.exists(txUidOptionsTempPath) ||
+        (!currentMatches && deserializeJson(doc, builtinOptions.c_str())))
+    {
+        return false;
+    }
+
+    // 按 4.1.0 的含义处理末四字节全零的 UID，恢复启动时默认的绑定身份。
+    const bool hasUID = uid[2] || uid[3] || uid[4] || uid[5];
+    if (hasUID)
+    {
+        copyArray(uid, sizeof(firmwareOptions.uid), doc["uid"].to<JsonArray>());
+    }
+    else
+    {
+        doc.remove("uid");
+    }
+    doc["customised"] = true;
+    if (doc.overflowed())
+    {
+        return false;
+    }
+
+    // 先写并核对副本。写入空间不足时可以保留原来的 options.json。
+    File staged = SPIFFS.open(txUidOptionsTempPath, "w");
+    if (!staged)
+    {
+        return false;
+    }
+    const size_t expectedSize = measureJson(doc);
+    const size_t written = serializeJson(doc, staged);
+    staged.close();
+    staged = SPIFFS.open(txUidOptionsTempPath, "r");
+    const bool complete = staged && staged.size() == expectedSize && written == expectedSize;
+    staged.close();
+    if (!complete || (SPIFFS.exists("/options.json") && !SPIFFS.remove("/options.json")))
+    {
+        SPIFFS.remove(txUidOptionsTempPath);
+        return false;
+    }
+
+    // 副本完整时即可提交，若改名中断，下一次启动仍能从副本载入。
+    SPIFFS.rename(txUidOptionsTempPath, "/options.json");
+    firmwareOptions.hasUID = hasUID;
+    memcpy(firmwareOptions.uid, uid, sizeof(firmwareOptions.uid));
+    return true;
+}
+#endif
+
 /**
  * @brief:  Checks if the strmFlash currently is pointing to something that looks like
  *          a string (not all 0xFF). Position in the stream will not be changed.
@@ -265,9 +347,8 @@ bool options_HasStringInFlash(EspFlashStream &strmFlash)
 }
 
 /**
- * @brief:  Internal read options from either the flash stream at the end of the sketch or the options.json file
- *          Fills the firmwareOptions variable
- * @return: true if either was able to be parsed
+ * @brief 从固件末尾或 SPIFFS 载入选项并填充 firmwareOptions。
+ * @param strmFlash 指向启动固件的 Flash 数据流。
  */
 static void options_LoadFromFlashOrFile(EspFlashStream &strmFlash)
 {
@@ -289,8 +370,12 @@ static void options_LoadFromFlashOrFile(EspFlashStream &strmFlash)
         hasFlash = true;
     }
 
-    // load options.json from the SPIFFS partition
+    // 读取 SPIFFS 配置，启用 UART 写 UID 时也处理上一次保存留下的副本。
+#if defined(ELRS_TX_UART_UID)
+    File file = openSavedOptions();
+#else
     File file = SPIFFS.open("/options.json", "r");
+#endif
     if (file && !file.isDirectory())
     {
         DeserializationError error = deserializeJson(spiffsDoc, file);

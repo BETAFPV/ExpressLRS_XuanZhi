@@ -68,6 +68,16 @@ extern String& getOptions();
 extern String& getHardware();
 extern void saveOptions();
 
+#if defined(ELRS_TX_UART_UID)
+/**
+ * @brief 保存 TX 的有效空中 UID 设置，供下次启动载入。
+ * @param uid 6 字节 UID。末四字节全为 0 时恢复默认绑定身份。
+ * @return 文件写入成功返回 true，失败时保留原有设置并返回 false。
+ * @note 由 ESP8285 的主循环调用，函数返回前已复制 UID。当前空中链路继续使用本次启动加载的 UID。
+ */
+bool options_SetTxUID(const uint8_t uid[6]);
+#endif
+
 #include "EspFlashStream.h"
 bool options_HasStringInFlash(EspFlashStream &strmFlash);
 void options_SetTrueDefaults();

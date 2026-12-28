@@ -79,6 +79,12 @@ LQCALC<25> LQCalc;
 
 volatile bool busyTransmitting;
 static volatile bool ModelUpdatePending;
+#if defined(ELRS_TX_UART_UID)
+/** @brief 由同线程的串口轮询提交，TX 主循环消费的待保存 UID。 */
+static uint8_t pendingUartTxUid[UID_LEN];
+/** @brief 置位后主循环在射频停止访问 SPI 的窗口写入 UID。 */
+static bool pendingUartTxUidWrite;
+#endif
 
 uint8_t MSPDataPackage[5];
 #define BindingSpamAmount 25
@@ -865,6 +871,62 @@ static void ConfigChangeCommit()
   devicesTriggerEvent();
 }
 
+#if defined(ELRS_TX_UART_UID)
+/**
+ * @brief 复制 UART 收到的 UID，等待当前设备轮询结束后保存。
+ * @param uid 已校验的 6 字节数据，仍由 UART 接收缓冲区持有。
+ */
+void queueUartTxUid(const uint8_t *uid)
+{
+  // 按值复制，避免后续 CRSF 帧覆盖原始请求。
+  memcpy(pendingUartTxUid, uid, sizeof(pendingUartTxUid));
+  pendingUartTxUidWrite = true;
+}
+
+/** @brief 暂停射频定时器，待在途发送结束后保存 UID 并安排重启。 */
+static void CheckUartTxUidWrite()
+{
+  // 串口设备轮询和此处串行执行，不在 UART 回调内阻塞写 Flash。
+  if (!pendingUartTxUidWrite)
+  {
+    return;
+  }
+  pendingUartTxUidWrite = false;
+
+  // 停止调度新的射频帧。50 ms 足以覆盖此目标支持的 50 Hz 至 500 Hz 发包周期。
+  const bool timerWasRunning = hwTimer::running;
+  hwTimer::stop();
+  const uint32_t waitStarted = millis();
+  while (busyTransmitting && millis() - waitStarted < 50U)
+  {
+    delay(1);
+  }
+
+  // 等已发出的包完成再让 SX1280 退出遥测接收，避开 Flash 擦写期间的射频 SPI 操作。
+  if (!busyTransmitting)
+  {
+    if (TelemetryRcvPhase != ttrpTransmitting)
+    {
+      Radio.SetTxIdleMode();
+      TelemetryRcvPhase = ttrpTransmitting;
+    }
+
+    if (options_SetTxUID(pendingUartTxUid))
+    {
+      // 由启动流程加载新 UID，一起重新计算空中链路的 CRC 初值与跳频序列。
+      const unsigned long deadline = millis() + 200U;
+      rebootTime = deadline != 0 ? deadline : 1U;
+    }
+  }
+
+  // 保持保存前的定时器运行状态。启动新身份前仍使用当前 UID。
+  if (timerWasRunning)
+  {
+    hwTimer::resume();
+  }
+}
+#endif
+
 /** @brief  等待同步包发完后应用和保存待生效的模型配置。 */
 static void CheckConfigChangePending()
 {
@@ -1605,6 +1667,7 @@ void setup()
   }
 }
 
+/** @brief 轮询 TX 设备、处理待生效的配置并更新空中遥测。 */
 void loop()
 {
   uint32_t now = millis();
@@ -1626,12 +1689,17 @@ void loop()
   // Update UI devices
   devicesUpdate(now);
 
+#if defined(ELRS_TX_UART_UID)
+  // 串口轮询结束后，由 TX 主循环拥有射频定时器和持久化操作。
+  CheckUartTxUidWrite();
+#endif
+
   // Not a device because it must be run on the loop core
   checkBackpackUpdate();
 
   #if defined(PLATFORM_ESP8266) || defined(PLATFORM_ESP32)
-    // If the reboot time is set and the current time is past the reboot time then reboot.
-    if (rebootTime != 0 && now > rebootTime) {
+    // 用有符号时间差检查重启时刻，兼容 millis() 回绕。
+    if (rebootTime != 0 && static_cast<int32_t>(now - rebootTime) >= 0) {
       ESP.restart();
     }
   #endif
