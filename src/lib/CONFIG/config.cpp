@@ -612,10 +612,14 @@ TxConfig::SetPTREnableChannel(uint8_t ptrEnableChannel)
     }
 }
 
+/**
+ * @brief 为发射机的全部模型初始化出厂配置。
+ * @param commit 为 true 时将默认配置保存到非易失存储。
+ */
 void
 TxConfig::SetDefaults(bool commit)
 {
-    // Reset everything to 0/false and then just set anything that zero is not appropriate
+    // 先清零，未指定固定遥测比例时，零值对应随包率选择比例。
     memset(&m_config, 0, sizeof(m_config));
 
     m_config.version = TX_CONFIG_VERSION | TX_CONFIG_MAGIC;
@@ -651,16 +655,24 @@ TxConfig::SetDefaults(bool commit)
     };
     m_config.buttonColors[1].raw = default_actions2.raw;
 
+    // 每个模型分别保存射频参数，包率以速率表索引写入。
     for (unsigned i=0; i<CONFIG_TX_MODEL_CNT; i++)
     {
         SetModelId(i);
-        #if defined(RADIO_SX127X)
+        #if defined(TX_DEFAULT_RATE)
+            SetRate(enumRatetoIndex(TX_DEFAULT_RATE));
+        #elif defined(RADIO_SX127X)
             SetRate(enumRatetoIndex(RATE_LORA_200HZ));
         #elif defined(RADIO_LR1121)
             SetRate(enumRatetoIndex(POWER_OUTPUT_VALUES_COUNT == 0 ? RATE_LORA_250HZ : RATE_LORA_200HZ));
         #elif defined(RADIO_SX128X)
             SetRate(enumRatetoIndex(RATE_LORA_250HZ));
         #endif
+        #if defined(TX_DEFAULT_TLM_RATIO)
+            // 使用目标指定的固定遥测比例，包率切换时仍沿用该比例。
+            SetTlm(TX_DEFAULT_TLM_RATIO);
+        #endif
+        // 在板卡支持的功率范围内选用默认档位。
         SetPower(POWERMGNT::getDefaultPower());
 #if defined(PLATFORM_ESP32)
         // ESP32 nvs needs to commit every model

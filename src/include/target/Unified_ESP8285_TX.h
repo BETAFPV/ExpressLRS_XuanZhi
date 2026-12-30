@@ -35,7 +35,10 @@
 #define MinPower (PowerLevels_e)hardware_int(HARDWARE_power_min)
 #define HighPower (PowerLevels_e)hardware_int(HARDWARE_power_high)
 #define MaxPower (PowerLevels_e)hardware_int(HARDWARE_power_max)
+#if !defined(DefaultPower)
+/** @brief 目标未指定默认功率时，采用板卡硬件配置中的功率档位。 */
 #define DefaultPower (PowerLevels_e)hardware_int(HARDWARE_power_default)
+#endif
 
 //#define POWER_OUTPUT_DACWRITE (hardware_int(HARDWARE_power_control)==3)
 #define POWER_OUTPUT_FIXED -99
